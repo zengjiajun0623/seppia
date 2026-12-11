@@ -1,3 +1,4 @@
+#include "core/os.h"
 #include "engine/session.h"
 
 #include "core/check.h"
@@ -61,13 +62,15 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     SEPPIA_CHECK(!ids.empty(), "Session::prepare_and_prefill: prompt is empty");
     const std::size_t n = ids.size();
 
+    // While dumping DFlash2 features every prompt must be prefilled from token 0.
+    static const bool tap_dump = !env::str("SEPPIA_TAP_DUMP").empty();
     const bool can_extend =
-        !tokens_in_state_.empty() && (drafter_ == nullptr || drafter_in_step_) &&
+        !tap_dump && !tokens_in_state_.empty() && (drafter_ == nullptr || drafter_in_step_) &&
         tokens_in_state_.size() < n &&
         std::equal(tokens_in_state_.begin(), tokens_in_state_.end(), ids.begin());
 
     const bool can_checkpoint =
-        !can_extend && has_checkpoint_ && !checkpoint_ids_.empty() &&
+        !tap_dump && !can_extend && has_checkpoint_ && !checkpoint_ids_.empty() &&
         checkpoint_ids_.size() <= n &&
         std::equal(checkpoint_ids_.begin(), checkpoint_ids_.end(), ids.begin());
 
@@ -75,7 +78,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         can_extend ? tokens_in_state_.size() : (can_checkpoint ? checkpoint_ids_.size() : 0);
 
     std::optional<tier::PrefixMatch> parked_match;
-    if (store_ != nullptr) {
+    if (store_ != nullptr && !tap_dump) {
         const int min_tokens = std::max(min_park_tokens_, static_cast<int>(live_matched) + 1);
         parked_match = store_->find_prefix(ids, min_tokens);
     }

@@ -19,6 +19,7 @@
 #include "models/common/suffix.h"
 #include "models/qwen4/kernels.h"
 
+#include <cstdio>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -2690,6 +2691,24 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             }
         }
 
+        if (record_taps && !c.is_measuring() && num_taps_ > 0) {
+            static const std::string tap_dump_path = env::str("SEPPIA_TAP_DUMP");
+            if (!tap_dump_path.empty()) {
+                // record: int32 magic 'TAPS', pos0, n, width; int32 tokens[n]; uint16 taps[n*width]
+                static std::FILE* tap_fp = std::fopen(tap_dump_path.c_str(), "ab");
+                SEPPIA_CHECK(tap_fp != nullptr, "qwen4: cannot open SEPPIA_TAP_DUMP");
+                const int width = num_taps_ * model_.hidden;
+                std::vector<uint16_t> host(static_cast<std::size_t>(n) * width);
+                CUDA_CHECK(cudaStreamSynchronize(c.stream));
+                CUDA_CHECK(cudaMemcpy(host.data(), taps.data, host.size() * sizeof(uint16_t),
+                                      cudaMemcpyDeviceToHost));
+                const int32_t hdr[4] = {0x53504154, static_cast<int32_t>(pos0), n, width};
+                std::fwrite(hdr, sizeof(hdr), 1, tap_fp);
+                std::fwrite(chunk_toks.data(), sizeof(int32_t), chunk_toks.size(), tap_fp);
+                std::fwrite(host.data(), sizeof(uint16_t), host.size(), tap_fp);
+                std::fflush(tap_fp);
+            }
+        }
         state_->token_history.insert(state_->token_history.end(), chunk_toks.begin(),
                                      chunk_toks.end());
         done += n;

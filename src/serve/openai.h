@@ -54,6 +54,7 @@ struct ChatRequest {
     bool include_usage = false;
     bool want_logprobs = false;
     int logprobs_top_k = 0;
+    bool return_token_ids = false;  // local extension: echo prompt/completion token ids
 };
 
 struct ParseOptions {

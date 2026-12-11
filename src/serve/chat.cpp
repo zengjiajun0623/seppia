@@ -114,6 +114,8 @@ struct Exchange {
     int64_t created = 0;
     std::optional<Clock::time_point> first_token_at;
     std::optional<std::string> failure;
+    bool return_ids = false;
+    std::vector<int32_t> gen_ids;
 };
 
 struct StreamState {
@@ -148,6 +150,7 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
             }
             if (!x.first_token_at.has_value()) x.first_token_at = Clock::now();
             const int before = x.parser.num_tokens();
+            if (x.return_ids) x.gen_ids.push_back(tok);
             x.parser.feed(tok, deltas);
             if (have_lp && x.parser.num_tokens() > before) {
                 x.lp_rows.push_back(std::move(batch.logprobs[lp_idx]));
@@ -390,6 +393,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), request.stream,
                                         request.include_usage, protocol);
     x->want_logprobs = request.want_logprobs;
+    x->return_ids = request.return_token_ids;
 
     if (!x->stream) {
         try {
@@ -410,11 +414,15 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
         const text::Completion result = x->parser.result();
         const int input_tokens = static_cast<int>(x->job->prompt_ids.size());
         const int output_tokens = x->parser.num_tokens();
-        send_json(res, 200,
-                  protocol_completion_json(x->protocol, x->job->id, x->created, model_id_, result,
-                                           input_tokens, output_tokens, stats.reused_tokens,
-                                           stats, x->want_logprobs ? &x->lp_rows : nullptr,
-                                           &fmt_.tokenizer()));
+        Json out_body = protocol_completion_json(
+            x->protocol, x->job->id, x->created, model_id_, result, input_tokens, output_tokens,
+            stats.reused_tokens, stats, x->want_logprobs ? &x->lp_rows : nullptr,
+            &fmt_.tokenizer());
+        if (x->return_ids) {
+            out_body["x_prompt_token_ids"] = x->job->prompt_ids;
+            out_body["x_completion_token_ids"] = x->gen_ids;
+        }
+        send_json(res, 200, out_body);
         return;
     }
 

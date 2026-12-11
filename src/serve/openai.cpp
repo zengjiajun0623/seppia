@@ -525,6 +525,23 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     }
 
     text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
+    if (const Json* raw = find_non_null(body, "prompt_token_ids")) {
+        // Local extension: prefill exactly these token ids (already chat-templated), bypassing the
+        // template. Used to dump DFlash2 training features for recorded sequences.
+        if (!raw->is_array() || raw->empty()) {
+            throw BadRequest("'prompt_token_ids' must be a non-empty array", "prompt_token_ids");
+        }
+        rendered.ids.clear();
+        rendered.ids.reserve(raw->size());
+        for (const Json& v : *raw) {
+            if (!v.is_number_integer()) {
+                throw BadRequest("'prompt_token_ids' must hold integers", "prompt_token_ids");
+            }
+            rendered.ids.push_back(static_cast<int32_t>(v.get<int64_t>()));
+        }
+        rendered.prefill_ids.clear();
+        rendered.gen_prompt_tokens = 0;
+    }
     ChatRequest req;
     if (!image_parts.empty()) {
         const int32_t placeholder_id = fmt.image_placeholder_id();
@@ -636,6 +653,9 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         }
     }
 
+    if (const Json* r = find_non_null(body, "return_token_ids")) {
+        req.return_token_ids = r->is_boolean() && r->get<bool>();
+    }
     req.tool_choice = tool_choice;
     req.enable_thinking = enable_thinking;
     req.response_format = response_format;
