@@ -916,6 +916,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
 
     void reset(Stream stream) override {
         tree_wide_win_ = 8;
+        reset_adapt();
         SuffixHybridMixin::reset(stream);
     }
 
@@ -949,21 +950,27 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
             }
             return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
         }
-        std::array<int32_t, 16> wide_probe{};
-        const int wide_k =
-            draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, wide_probe, 0.0f);
-        if (wide_k >= 15) {
-            return inner_.override_proposal(
-                std::span<const int32_t>(
-                    wide_probe.data(),
-                    static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
-                stream);
+        reset_adapt();
+        if (suffix_allowed()) {
+            std::array<int32_t, 16> wide_probe{};
+            const int wide_k =
+                draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, wide_probe, 0.0f);
+            if (wide_k >= 15) {
+                last_src_ = Src::suffix;
+                return inner_.override_proposal(
+                    std::span<const int32_t>(
+                        wide_probe.data(),
+                        static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
+                    stream);
+            }
+            if (auto match = lookup_override(temperature)) {
+                last_src_ = Src::suffix;
+                return inner_.override_proposal(
+                    std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
+                    stream);
+            }
         }
-        if (auto match = lookup_override(temperature)) {
-            return inner_.override_proposal(
-                std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
-                stream);
-        }
+        last_src_ = Src::df2;
         return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
     }
 
@@ -999,33 +1006,80 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
             return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
                                   first_verified_pos, temperature, seed, stream);
         }
-        std::array<int32_t, 16> wide_probe{};
-        const int wide_k =
-            draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, wide_probe, 0.0f);
-        if (wide_k >= 15) {
-            const int commit_rows = static_cast<int>(verified_tokens.size());
-            const int commit_start = first_verified_pos - 1;
-            inner_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
-            return inner_.override_proposal(
-                std::span<const int32_t>(
-                    wide_probe.data(),
-                    static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
-                stream);
+        note_round(verified_tokens.size());
+        if (suffix_allowed()) {
+            std::array<int32_t, 16> wide_probe{};
+            const int wide_k =
+                draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, wide_probe, 0.0f);
+            if (wide_k >= 15) {
+                const int commit_rows = static_cast<int>(verified_tokens.size());
+                const int commit_start = first_verified_pos - 1;
+                inner_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
+                last_src_ = Src::suffix;
+                return inner_.override_proposal(
+                    std::span<const int32_t>(
+                        wide_probe.data(),
+                        static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
+                    stream);
+            }
+            if (auto match = lookup_override(temperature)) {
+                const int commit_rows = static_cast<int>(verified_tokens.size());
+                const int commit_start = first_verified_pos - 1;
+                inner_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
+                last_src_ = Src::suffix;
+                return inner_.override_proposal(
+                    std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
+                    stream);
+            }
         }
-        if (auto match = lookup_override(temperature)) {
-            const int commit_rows = static_cast<int>(verified_tokens.size());
-            const int commit_start = first_verified_pos - 1;
-            inner_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
-            return inner_.override_proposal(
-                std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
-                stream);
-        }
+        last_src_ = Src::df2;
         return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
                               first_verified_pos, temperature, seed, stream);
     }
 
   private:
     int tree_wide_win_ = 8;
+
+    // Adaptive source choice in linear (non-tree) mode: suffix overrides replace the DFlash2 draft,
+    // which wins big on verbatim copies but loses when the context repeats structure with new values
+    // (e.g. rewriting numbers). Track verified tokens per round for each source and keep using the
+    // better one, re-probing the suffix every k_hyb_probe rounds. SEPPIA_HYB_ADAPT=0 disables.
+    enum class Src : uint8_t { none, df2, suffix };
+    static constexpr int k_hyb_probe = 16;
+    Src last_src_ = Src::none;
+    float ema_df2_ = 0.0f;
+    float ema_suf_ = 0.0f;
+    int n_df2_ = 0;
+    int n_suf_ = 0;
+    int since_suf_probe_ = 0;
+
+    void reset_adapt() noexcept {
+        last_src_ = Src::none;
+        ema_df2_ = ema_suf_ = 0.0f;
+        n_df2_ = n_suf_ = since_suf_probe_ = 0;
+    }
+    void note_round(std::size_t verified) noexcept {
+        const float v = static_cast<float>(verified);
+        if (last_src_ == Src::df2) {
+            ema_df2_ = n_df2_ ? 0.8f * ema_df2_ + 0.2f * v : v;
+            ++n_df2_;
+        } else if (last_src_ == Src::suffix) {
+            ema_suf_ = n_suf_ ? 0.7f * ema_suf_ + 0.3f * v : v;
+            ++n_suf_;
+        }
+    }
+    bool suffix_allowed() noexcept {
+        static const bool adapt = env::flag("SEPPIA_HYB_ADAPT").value_or(true);
+        if (!adapt) return true;
+        if (n_suf_ < 2) return true;
+        if (n_df2_ < 2) return false;
+        if (ema_suf_ >= ema_df2_) return true;
+        if (++since_suf_probe_ >= k_hyb_probe) {
+            since_suf_probe_ = 0;
+            return true;
+        }
+        return false;
+    }
 };
 
 }
