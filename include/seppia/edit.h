@@ -43,6 +43,9 @@ struct Settings {
     std::vector<ControlVector> control_vectors;
     int control_layer_start = -1;
     int control_layer_end = -1;
+    // Strata/llama.cpp-patch 'project' mode: h -= s (h.v^) v^ per HC stream, s = |sum of scaled
+    // vectors|, instead of h += v. Encoded in the plan as a negative steer_alpha (= -s).
+    bool control_project = false;
 };
 
 struct Plan {

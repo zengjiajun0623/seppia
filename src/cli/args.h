@@ -141,6 +141,7 @@ struct EngineFlags {
     double steer_scale = 1.0;
     std::vector<std::string> control_vector;
     std::string control_layer_range;
+    std::string cvec_mode;
     std::string kv_host_budget;
     std::string vram_budget;
     std::string moe_host_mb;

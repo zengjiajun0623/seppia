@@ -2351,4 +2351,30 @@ void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst,
                        "qwen4::scale_i32_to_bf16_unpad: invalid arguments", stream);
 }
 
+namespace {
+__global__ void __launch_bounds__(k_threads)
+cvec_project_kernel(__nv_bfloat16* __restrict__ hc_state, int hidden,
+                    const float* __restrict__ dir, float s) {
+    __shared__ float smem[k_threads >> 5];
+    __nv_bfloat16* row = hc_state + static_cast<std::size_t>(blockIdx.x) * hidden;
+    float dot = 0.0f;
+    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += k_threads) {
+        dot = fmaf(__bfloat162float(row[d]), __ldg(dir + d), dot);
+    }
+    dot = block_reduce_sum(dot, smem);
+    const float k = s * dot;
+    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += k_threads) {
+        row[d] = __float2bfloat16_rn(fmaf(-k, __ldg(dir + d), __bfloat162float(row[d])));
+    }
+}
+}  // namespace
+
+void cvec_project(__nv_bfloat16* hc_state, int rows, int hidden, const float* dir, float s,
+                  cudaStream_t stream) {
+    if (rows <= 0) return;
+    cvec_project_kernel<<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(hc_state, hidden,
+                                                                              dir, s);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace seppia::models::qwen4::kernels_q4

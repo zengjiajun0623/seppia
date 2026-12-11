@@ -30,6 +30,10 @@ bool hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat1
                 uint16_t* taps = nullptr, int num_taps = 0, int tap_slot = -1,
                 int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
+// Control-vector projection on every HC stream of every token: h -= s (h.dir) dir (dir unit).
+void cvec_project(__nv_bfloat16* hc_state, int rows, int hidden, const float* dir, float s,
+                  cudaStream_t stream);
+
 bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                      const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
                      const __nv_bfloat16* shared_gate_logit, const float* inject_w,

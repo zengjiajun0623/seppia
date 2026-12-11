@@ -210,7 +210,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             if (v.has_ablation()) {
                 throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
             }
-            if (v.has_steer() && v.steer_alpha != 1.0f) {
+            // alpha 1: pre-scaled additive vector; alpha < 0: --cvec-mode project (s = -alpha)
+            if (v.has_steer() && v.steer_alpha != 1.0f && !(v.steer_alpha < 0.0f)) {
                 throw std::invalid_argument(
                     "qwen4: only pre-scaled GGUF control vectors are supported "
                     "(use --control-vector or --steer <file.gguf>)");

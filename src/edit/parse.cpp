@@ -246,7 +246,8 @@ void validate_cvec_tensor(const gguf::TensorInfo& t, int expected_hidden) {
 }
 
 void load_control_vectors_into(std::span<const ControlVector> cvecs, int layer_start,
-                               int layer_end, const ModelConfig& cfg, ParsedPlan& plan) {
+                               int layer_end, const ModelConfig& cfg, ParsedPlan& plan,
+                               bool project) {
     if (layer_start > 0 && layer_end > 0 && layer_start > layer_end) {
         throw std::invalid_argument("control_vector: layer_start must be <= layer_end");
     }
@@ -301,7 +302,7 @@ void load_control_vectors_into(std::span<const ControlVector> cvecs, int layer_s
         if (acc.empty()) continue;
 
         VisitOffsets& vo = plan.mlp[static_cast<std::size_t>(il)];
-        if (vo.has_steer()) {
+        if (vo.has_steer() && vo.steer_alpha > 0.0f) {
             const auto* prev = reinterpret_cast<const float*>(plan.blob.data() + vo.steer_vec_off);
             const double prev_alpha = static_cast<double>(vo.steer_alpha);
             for (std::size_t d = 0; d < hidden_elems; ++d) {
@@ -322,6 +323,22 @@ void load_control_vectors_into(std::span<const ControlVector> cvecs, int layer_s
         if (!any_nonzero) {
             vo.steer_vec_off = k_no_offset;
             vo.steer_alpha = 0.0f;
+            continue;
+        }
+        if (project) {
+            double nrm = 0.0;
+            for (std::size_t d = 0; d < hidden_elems; ++d) nrm += acc[d] * acc[d];
+            nrm = std::sqrt(nrm);
+            if (!(nrm > 0.0)) {
+                vo.steer_vec_off = k_no_offset;
+                vo.steer_alpha = 0.0f;
+                continue;
+            }
+            for (std::size_t d = 0; d < hidden_elems; ++d) {
+                scaled[d] = static_cast<float>(acc[d] / nrm);
+            }
+            vo.steer_vec_off = append_aligned_floats(plan.blob, scaled.data(), hidden_elems);
+            vo.steer_alpha = -static_cast<float>(nrm);
             continue;
         }
         vo.steer_vec_off = append_aligned_floats(plan.blob, scaled.data(), hidden_elems);
@@ -362,7 +379,7 @@ ParsedPlan parse(const Settings& settings, const ModelConfig& cfg) {
     }
     if (!cvecs.empty()) {
         load_control_vectors_into(cvecs, settings.control_layer_start, settings.control_layer_end,
-                                  cfg, plan);
+                                  cfg, plan, settings.control_project);
     }
 
     bool any_ablation = false;

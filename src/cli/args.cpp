@@ -553,6 +553,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--control-vector-layer-range", "START:END",
                        "inclusive layer range for control vectors (default: 1:n_layer-1)",
                        &f.control_layer_range);
+    ap.advanced_option("--cvec-mode", "add|project",
+                       "control vector mode: add h += v (default) or project h -= |v| (h.v^) v^",
+                       &f.cvec_mode);
     ap.advanced_option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 256)",
                        &f.min_park_tokens);
     ap.advanced_option("--qcache-dir", "DIR", "on-disk quantized dense weight cache directory", &f.qcache_dir);
@@ -689,6 +692,12 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             parse_control_layer_range("--control-vector-layer-range", f.control_layer_range);
         opt.edit.control_layer_start = lo;
         opt.edit.control_layer_end = hi;
+    }
+    if (ap.given("--cvec-mode")) {
+        const std::string v = parse::ascii_lower(f.cvec_mode);
+        if (v == "project") opt.edit.control_project = true;
+        else if (v == "add") opt.edit.control_project = false;
+        else parse::fail("--cvec-mode", f.cvec_mode, "expected add or project");
     }
     if (ap.given("--kv-host-budget")) parse_host_budget(f.kv_host_budget, opt.tier);
     if (ap.given("--vram-budget")) opt.vram_budget_bytes = parse_vram_budget("--vram-budget", f.vram_budget);

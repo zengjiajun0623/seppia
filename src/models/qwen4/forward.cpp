@@ -1770,11 +1770,18 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                             nullptr, 0, -1, x_q8_ready);
         bool next_q8 = false;
         const edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
-        const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
-        run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, next_norm_w,
-                            next_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_hc_q8,
-                            next_q8, is_prefill, cvec_dir);
-        hc_norm_valid = (next_norm_w != nullptr);
+        const bool cvec_project = mlp_edit.has_steer() && mlp_edit.steer_alpha < 0.0f;
+        const float* const cvec_dir =
+            (mlp_edit.has_steer() && !cvec_project) ? mlp_edit.steer_vec : nullptr;
+        const float* const combine_norm_w = cvec_project ? nullptr : next_norm_w;
+        run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, combine_norm_w,
+                            combine_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{},
+                            want_next_hc_q8 && !cvec_project, next_q8, is_prefill, cvec_dir);
+        if (cvec_project && !c.is_measuring()) {
+            kernels_q4::cvec_project(hc_state.data, tokens * hc_count, hidden, mlp_edit.steer_vec,
+                                     -mlp_edit.steer_alpha, c.stream);
+        }
+        hc_norm_valid = (combine_norm_w != nullptr);
         hc_q8_valid = hc_norm_valid && next_q8;
     }
 }
