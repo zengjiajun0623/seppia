@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <chrono>
 #include <string>
 
 #include "core/os.h"
@@ -27,6 +28,49 @@ bool tree_host_ple_enabled() {
     static const bool on = seppia::env::flag("SEPPIA_TREE_HOST_PLE").value_or(false);
     return on;
 }
+// With a host-staged PLE table, tree verify wins on short contexts and loses on long ones (fixed
+// 8-node verify plus an SSD read per round). Probe both modes every epoch and keep the faster.
+struct TreeModeCtl {
+    static constexpr int k_probe = 8;
+    static constexpr int k_epoch = 64;
+    bool adapt = false;
+    bool best_tree = true;
+    int round = 0;
+    double tok[2] = {0.0, 0.0};
+    double ms[2] = {0.0, 0.0};
+
+    bool want_tree() const noexcept {
+        if (!adapt) return true;
+        const int r = round % k_epoch;
+        if (r < k_probe) return true;
+        if (r < 2 * k_probe) return false;
+        return best_tree;
+    }
+    void record(bool was_tree, int tokens, double round_ms) noexcept {
+        if (!adapt) return;
+        const int r = round % k_epoch;
+        // Sample the two probe windows; the first round after a switch still pays for the old mode.
+        if ((r >= 1 && r < k_probe) || (r > k_probe && r < 2 * k_probe)) {
+            const int i = was_tree ? 1 : 0;
+            tok[i] += static_cast<double>(tokens);
+            ms[i] += round_ms;
+        }
+        if (r == 2 * k_probe - 1) {
+            if (ms[0] > 0.0 && ms[1] > 0.0) best_tree = (tok[1] / ms[1]) > (tok[0] / ms[0]);
+            for (int i = 0; i < 2; ++i) {
+                tok[i] *= 0.75;
+                ms[i] *= 0.75;
+            }
+        }
+        ++round;
+    }
+};
+
+bool tree_adapt_enabled() {
+    static const bool on = seppia::env::flag("SEPPIA_TREE_ADAPT").value_or(true);
+    return on;
+}
+
 std::FILE* spec_dbg_file() {
     static std::FILE* fp = [] {
         const std::string path = seppia::env::str("SEPPIA_SPEC_DEBUG");
@@ -529,7 +573,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const float tree_temp = (sampler.params.temperature <= 0.0f) ? 1.25f : 1.60f;
     const TreeModeGuard tree_guard{drafter};
     bool tree_mode_enabled = false;
+    TreeModeCtl tree_ctl{};
+    tree_ctl.adapt = supports_tree_verify && state_->has_ple &&
+                     weights_->ple_uva_dev_ptr == nullptr && tree_adapt_enabled();
     auto sync_tree_mode = [&](bool want) noexcept {
+        want = want && tree_ctl.want_tree();
         if (want == tree_mode_enabled) return;
         drafter.set_tree_mode(want, want ? tree_temp : 0.0f, 0.95f, 4);
         tree_mode_enabled = want;
@@ -569,6 +617,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             break;
         }
 
+        const auto round_t0 = std::chrono::steady_clock::now();
         const int rem_ctx = state_->max_ctx - pos;
         const int rem_gen = max_new_tokens - stats.generated_tokens;
         const int round_pos = pos;
@@ -901,6 +950,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             stream_.get());
         anchor = committed[static_cast<std::size_t>(round_len - 1)];
+        tree_ctl.record(is_tree, round_len,
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - round_t0)
+                            .count());
         sync_tree_mode(supports_tree_verify &&
                        !(constraint != nullptr && constraint->is_active()));
         prop = drafter.advance(
