@@ -15,6 +15,18 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+std::FILE* spec_dbg_file() {
+    static std::FILE* fp = [] {
+        const char* path = std::getenv("SEPPIA_SPEC_DEBUG");
+        return (path != nullptr && *path != 0) ? std::fopen(path, "a") : nullptr;
+    }();
+    return fp;
+}
+}  // namespace
 
 namespace seppia::models::qwen4 {
 namespace {
@@ -356,6 +368,10 @@ SpecStats Qwen4Runtime::run_plain_decode(
         modifier.commit(std::span<const int32_t>(&tok, 1), stream_.get());
         ++stats.generated_tokens;
         ++stats.rounds;
+        if (std::FILE* dbg = spec_dbg_file()) {
+            std::fprintf(dbg, "P %d\n", tok);
+            std::fflush(dbg);
+        }
 
         const bool stop_hit = is_stop_token(tok, stop_ids);
         if (want_lp && !stop_hit) {
@@ -683,6 +699,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 }
                 if (constraint != nullptr) constraint->accept(single_tok);
                 modifier.commit(std::span<const int32_t>(&single_tok, 1), stream_.get());
+                if (std::FILE* dbg = spec_dbg_file()) {
+                    std::fprintf(dbg, "S pos=%d anchor=%d tok=%d\n", round_pos, anchor, single_tok);
+                    std::fflush(dbg);
+                }
                 ++stats.generated_tokens;
                 ++stats.rounds;
                 bool hit_cancel = false;
@@ -793,6 +813,21 @@ SpecStats Qwen4Runtime::run_spec_decode(
         stats.rounds += 1;
         stats.accepted_tokens += keep_round_acc;
         stats.generated_tokens += emit_n;
+        if (std::FILE* dbg = spec_dbg_file()) {
+            std::fprintf(dbg, "R pos=%d anchor=%d k=%d acc=%d wide=%d tree=%d D", round_pos, anchor,
+                         k_draft, accepted, is_wide ? 1 : 0, is_tree ? 1 : 0);
+            if (!is_wide && !is_tree) {
+                for (int i = 0; i < k_draft; ++i) {
+                    std::fprintf(dbg, " %d", state_->host_draft_tokens_pinned[i]);
+                }
+            }
+            std::fprintf(dbg, " C");
+            for (int i = 0; i < round_len; ++i) {
+                std::fprintf(dbg, " %d", committed[static_cast<std::size_t>(i)]);
+            }
+            std::fprintf(dbg, "\n");
+            std::fflush(dbg);
+        }
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
         bool hit_cancel = cancel.is_requested();
