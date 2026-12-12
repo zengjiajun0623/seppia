@@ -5,11 +5,11 @@
 #include "nn/nn_internal.h"
 
 #include "core/cuda_check.h"
+#include "core/os.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <stdexcept>
 
 namespace seppia::nn {
@@ -89,10 +89,7 @@ SideStream& side_stream() {
 }
 
 bool prestage_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("SEPPIA_MOE_PRESTAGE");
-        return v == nullptr || *v != '0';
-    }();
+    static const bool on = env::flag("SEPPIA_MOE_PRESTAGE").value_or(true);
     return on;
 }
 

@@ -16,20 +16,21 @@
 #include <string>
 #include <vector>
 #include <cstdio>
-#include <cstdlib>
+#include <string>
+
+#include "core/os.h"
 
 namespace {
+// Off by default: tree verify gains on short chat turns but loses on long agent turns when the
+// PLE rows come from host staging (always 8 nodes plus an SSD read per round).
 bool tree_host_ple_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("SEPPIA_TREE_HOST_PLE");
-        return v == nullptr || *v != '0';
-    }();
+    static const bool on = env::flag("SEPPIA_TREE_HOST_PLE").value_or(false);
     return on;
 }
 std::FILE* spec_dbg_file() {
     static std::FILE* fp = [] {
-        const char* path = std::getenv("SEPPIA_SPEC_DEBUG");
-        return (path != nullptr && *path != 0) ? std::fopen(path, "a") : nullptr;
+        const std::string path = env::str("SEPPIA_SPEC_DEBUG");
+        return path.empty() ? nullptr : std::fopen(path.c_str(), "a");
     }();
     return fp;
 }

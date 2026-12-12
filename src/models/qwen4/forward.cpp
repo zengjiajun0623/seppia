@@ -2025,11 +2025,9 @@ void Qwen4Runtime::stage_ple_from_history(std::span<const int32_t> tokens) {
 // spec, hash every node's n-gram along its parent chain, and stage the rows like a linear batch.
 void Qwen4Runtime::stage_ple_tree(const kernels::TreeSpec* tree_spec_dev) {
     kernels::TreeSpec spec{};
-    const auto t0 = std::chrono::steady_clock::now();
     CUDA_CHECK(cudaMemcpyAsync(&spec, tree_spec_dev, sizeof(spec), cudaMemcpyDeviceToHost,
                                stream_.get()));
     cuda::sync_download(stream_.get());
-    const auto t1 = std::chrono::steady_clock::now();
     std::array<int32_t, kernels::k_max_tree_nodes> toks{};
     std::array<int8_t, kernels::k_max_tree_nodes> parent{};
     const int nodes = std::clamp(static_cast<int>(spec.num_nodes), 0, kernels::k_max_tree_nodes);
@@ -2047,18 +2045,6 @@ void Qwen4Runtime::stage_ple_tree(const kernels::TreeSpec* tree_spec_dev) {
         take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
         static_cast<std::size_t>(take));
     stage_ple_async(std::span<const int32_t>(toks.data(), toks.size()), prev_span, parent.data());
-    if (std::getenv("SEPPIA_TREE_TIMING") != nullptr) {
-        static double sync_us = 0, stage_us = 0;
-        static long n = 0;
-        const auto t2 = std::chrono::steady_clock::now();
-        sync_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
-        stage_us += std::chrono::duration<double, std::micro>(t2 - t1).count();
-        if (++n % 200 == 0) {
-            std::fprintf(stderr, "[tree-timing] n=%ld sync_us=%.1f stage_us=%.1f\n", n, sync_us / 200,
-                         stage_us / 200);
-            sync_us = stage_us = 0;
-        }
-    }
 }
 
 void Qwen4Runtime::commit_qsa_deferred(int keep_tokens, int round_pos, bool compact_tree,
