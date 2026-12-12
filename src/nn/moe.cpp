@@ -4,7 +4,12 @@
 #include "kernels/dense/dense.h"
 #include "nn/nn_internal.h"
 
+#include "core/cuda_check.h"
+
+#include <cuda_runtime.h>
+
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace seppia::nn {
@@ -54,6 +59,43 @@ StageBinding bind_stage(Ctx& c, const weights::Expert& cached, const kernels::mo
     return out;
 }
 
+// First miss batch of a prefill stage, copied ahead of time on a side stream so the PCIe copy
+// overlaps the hit GEMMs instead of stalling the main stream.
+struct Prestage {
+    StageBinding stage{};
+    kernels::moe::RouteWork batch_work{};
+    std::int32_t* batch_count = nullptr;
+    cudaEvent_t ready = nullptr;  // null: fill on the main stream as before
+    bool valid = false;
+};
+
+struct SideStream {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t fork = nullptr;
+    cudaEvent_t up_ready = nullptr;
+    cudaEvent_t down_ready = nullptr;
+};
+
+SideStream& side_stream() {
+    static SideStream ss = [] {
+        SideStream v{};
+        CUDA_CHECK(cudaStreamCreateWithFlags(&v.stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&v.fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&v.up_ready, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&v.down_ready, cudaEventDisableTiming));
+        return v;
+    }();
+    return ss;
+}
+
+bool prestage_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("SEPPIA_MOE_PRESTAGE");
+        return v == nullptr || *v != '0';
+    }();
+    return on;
+}
+
 struct MissContext {
     const kernels::moe::cache::Table* cache = nullptr;
     const kernels::moe::RouteWork* miss_work = nullptr;
@@ -71,7 +113,7 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                        const MissContext* miss, std::uint16_t* out_bf16,
                        const kernels::moe::LaunchPolicy& policy, const kernels::moe::Shape& shape,
                        Fp8Fn fp8_fn, Q8Fn q8_fn, Int8Fn int8_fn, Bf16Fn bf16_fn,
-                       bool force_bf16 = false) {
+                       bool force_bf16 = false, const Prestage* pre = nullptr) {
     const bool use_fp8 =
         !force_bf16 && kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape);
     const bool use_q8 = !force_bf16 && !use_fp8 &&
@@ -80,8 +122,12 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                           kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape);
 
     auto tmp = c.scope();
-    const bool reserve_stage = (miss != nullptr && miss->cache != nullptr);
+    const bool has_pre = (pre != nullptr && pre->valid);
+    const bool reserve_stage = (miss != nullptr && miss->cache != nullptr) && !has_pre;
     const int stage_slots =
+        has_pre ? (c.is_measuring() ? std::min(k_prefill_stage_slots, shape.experts)
+                                    : std::min(k_prefill_stage_slots, std::max(1, miss->max_misses)))
+                :
         reserve_stage
             ? (c.is_measuring() ? std::min(k_prefill_stage_slots, shape.experts)
                                 : std::min(k_prefill_stage_slots, std::max(1, miss->max_misses)))
@@ -101,16 +147,26 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
             batch_count = batch_work.tiles_n + 1;
         }
     }
+    if (has_pre) {
+        stage = pre->stage;
+        batch_work = pre->batch_work;
+        batch_count = pre->batch_count;
+    }
 
     auto dispatch = [&](auto&& launch_fn) {
         launch_fn(experts, work);
         if (miss == nullptr || !miss->active || miss->max_misses <= 0) return;
         const int batches = math::ceil_div(miss->max_misses, stage_slots);
         for (int b = 0; b < batches; ++b) {
-            kernels::moe::cache::stage_batch(
-                shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n, miss->miss_experts,
-                miss->miss_exp_n, b * stage_slots, stage_slots, batch_work.tiles,
-                batch_work.tiles_n, batch_count, stage.planes, policy.sms, c.stream);
+            if (b == 0 && has_pre && pre->ready != nullptr) {
+                CUDA_CHECK(cudaStreamWaitEvent(c.stream, pre->ready, 0));
+            } else {
+                kernels::moe::cache::stage_batch(
+                    shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n,
+                    miss->miss_experts, miss->miss_exp_n, b * stage_slots, stage_slots,
+                    batch_work.tiles, batch_work.tiles_n, batch_count, stage.planes, policy.sms,
+                    c.stream);
+            }
             launch_fn(stage.experts, batch_work);
         }
     };
@@ -323,6 +379,50 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
         }
         const MissContext* miss_ptr = reserve_split ? &miss_ctx : nullptr;
         const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
+        Prestage pre_up{};
+        Prestage pre_down{};
+        if (reserve_split && prestage_enabled()) {
+            const int stage_slots =
+                c.is_measuring() ? std::min(k_prefill_stage_slots, shape.experts)
+                                 : std::min(k_prefill_stage_slots, std::max(1, miss_ctx.max_misses));
+            const std::size_t tile_ws_bytes =
+                static_cast<std::size_t>(miss_ctx.max_tiles) * sizeof(kernels::moe::TileDesc) +
+                2 * sizeof(std::int32_t);
+            auto prepare = [&](Prestage& ps, bool is_gate_up) {
+                ps.stage = bind_stage(c, experts, *cache, is_gate_up, stage_slots);
+                ps.batch_work = work;
+                auto bws = c.alloc_ws(tile_ws_bytes);
+                if (!c.is_measuring()) {
+                    ps.batch_work.tiles = static_cast<kernels::moe::TileDesc*>(bws.data);
+                    ps.batch_work.tiles_n = reinterpret_cast<std::int32_t*>(
+                        ps.batch_work.tiles + miss_ctx.max_tiles);
+                    ps.batch_count = ps.batch_work.tiles_n + 1;
+                }
+                ps.valid = true;
+            };
+            prepare(pre_up, true);
+            prepare(pre_down, false);
+            if (!c.is_measuring() && use_cache && miss_ctx.max_misses > 0) {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                CUDA_CHECK(cudaStreamIsCapturing(c.stream, &cap));
+                if (cap == cudaStreamCaptureStatusNone) {
+                    SideStream& ss = side_stream();
+                    CUDA_CHECK(cudaEventRecord(ss.fork, c.stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(ss.stream, ss.fork, 0));
+                    auto fill = [&](Prestage& ps, cudaEvent_t done) {
+                        kernels::moe::cache::stage_batch(
+                            shape.experts, miss_work.tiles, miss_work.tiles_n,
+                            miss_ctx.miss_experts, miss_ctx.miss_exp_n, 0, stage_slots,
+                            ps.batch_work.tiles, ps.batch_work.tiles_n, ps.batch_count,
+                            ps.stage.planes, pol.sms, ss.stream);
+                        CUDA_CHECK(cudaEventRecord(done, ss.stream));
+                        ps.ready = done;
+                    };
+                    fill(pre_up, ss.up_ready);
+                    fill(pre_down, ss.down_ready);
+                }
+            }
+        }
         {
             auto up_lora_scope = c.scope();
             Tensor<float2> delta_gu{};
@@ -344,13 +444,13 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
                       const kernels::moe::LaunchPolicy& lp, cudaStream_t st) {
                     kernels::moe::wgemm_gate_up(ex, in_p, toks, rw, out_p, lp, st, dgu);
                 },
-                has_lora_up);
+                has_lora_up, pre_up.valid ? &pre_up : nullptr);
         }
         run_prefill_stage(c, experts, experts.w2_format, weights::GateUpLayout::interleaved, false,
                           act_u16, tokens * shape.top_k, shape.inter, tokens, hit_work, miss_ptr,
                           down_u16, pol, shape, kernels::moe::wgemm_down_fp8,
                           kernels::moe::wgemm_down_q8, kernels::moe::wgemm_down_int8,
-                          kernels::moe::wgemm_down);
+                          kernels::moe::wgemm_down, false, pre_down.valid ? &pre_down : nullptr);
     }
 
     auto* out_u16 = reinterpret_cast<std::uint16_t*>(out.data);
