@@ -2279,8 +2279,20 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
     const int ctx_est = (kv_grow_active || cfg.profile.ctx.mode != gpu::CtxMode::fixed)
                             ? std::min(cfg.profile.ctx.tokens, k_kv_grow_init_tokens)
                             : cfg.profile.ctx.tokens;
-    const std::size_t resident_est =
-        moe_host::reserve_bytes(non_expert_bytes, kv_est_bytes(ctx_est), cfg.enable_spec);
+    // The fixed reserve mostly sits idle until the KV cache grows into it, and kv-grow already
+    // shrinks the expert cache on demand. SEPPIA_VRAM_RESERVE_MB trades that idle reserve for
+    // resident experts at short and medium context.
+    const std::size_t default_reserve =
+        moe_host::k_runtime_reserve_bytes +
+        (cfg.enable_spec ? moe_host::k_spec_reserve_bytes : std::size_t{0});
+    const long reserve_mb_env = env::integer("SEPPIA_VRAM_RESERVE_MB").value_or(-1);
+    const std::size_t reserve_now =
+        reserve_mb_env >= 0 ? (static_cast<std::size_t>(reserve_mb_env) << 20) : default_reserve;
+    const auto with_reserve = [&](std::size_t est) noexcept {
+        return est - default_reserve + reserve_now;
+    };
+    const std::size_t resident_est = with_reserve(
+        moe_host::reserve_bytes(non_expert_bytes, kv_est_bytes(ctx_est), cfg.enable_spec));
 
     const std::size_t pin_limit = os::host_pin_limit_bytes();
     const std::size_t pinned_now = cuda::PinnedHost::total_pinned_bytes();
@@ -2326,8 +2338,8 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
     bool elastic_full = false;
     if (kv_grow_active && p.cache_layers == 0 && p.host_layers == 0 &&
         !cfg.moe_host_bytes.has_value()) {
-        const std::size_t full_resident_est = moe_host::reserve_bytes(
-            non_expert_bytes, kv_est_bytes(cfg.profile.ctx.tokens), cfg.enable_spec);
+        const std::size_t full_resident_est = with_reserve(moe_host::reserve_bytes(
+            non_expert_bytes, kv_est_bytes(cfg.profile.ctx.tokens), cfg.enable_spec));
         const moe_host::Plan full_p =
             moe_host::plan(layer_expert_bytes, experts, min_slots, full_resident_est,
                            cfg.vram_budget_bytes, std::nullopt, pin_budget);
