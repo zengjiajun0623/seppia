@@ -302,7 +302,8 @@ PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundl
 }
 
 void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
-                 std::span<const int32_t> prev_tokens, std::span<int32_t> out_rows) noexcept {
+                 std::span<const int32_t> prev_tokens, std::span<int32_t> out_rows,
+                 const int8_t* tree_parent) noexcept {
     const int n_tokens = static_cast<int>(tokens.size());
     const int n_gram = params.ngram_size;
     const int n_heads = params.n_heads;
@@ -317,13 +318,21 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
         ctx[0] = cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(fallback_tok);
 
         bool cut = false;
+        int node = i;
+        int prev_back = 0;
         for (int s = 1; s < n_gram; ++s) {
             int32_t t = -1;
             if (!cut) {
-                if (i >= s) {
-                    t = tokens[static_cast<std::size_t>(i - s)];
+                if (node >= 0) {
+                    node = (tree_parent != nullptr) ? static_cast<int>(tree_parent[node])
+                                                    : (node - 1);
+                    if (node >= n_tokens) node = -1;
+                }
+                if (node >= 0) {
+                    t = tokens[static_cast<std::size_t>(node)];
                 } else {
-                    const int prev_idx = n_prev - (s - i);
+                    ++prev_back;
+                    const int prev_idx = n_prev - prev_back;
                     if (prev_idx >= 0 && prev_idx < n_prev) {
                         t = prev_tokens[static_cast<std::size_t>(prev_idx)];
                     }

@@ -19,6 +19,13 @@
 #include <cstdlib>
 
 namespace {
+bool tree_host_ple_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("SEPPIA_TREE_HOST_PLE");
+        return v == nullptr || *v != '0';
+    }();
+    return on;
+}
 std::FILE* spec_dbg_file() {
     static std::FILE* fp = [] {
         const char* path = std::getenv("SEPPIA_SPEC_DEBUG");
@@ -514,7 +521,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     const bool supports_tree_verify =
         drafter.supports_tree_mode() && !weights_->embed_on_host &&
-        (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) &&
+        (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr || tree_host_ple_enabled()) &&
         (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16 ||
          kv::is_sealed(state_->kv_fmt)) &&
         !modifier.is_active() && (supports_fast_greedy || supports_fast_topk);
@@ -589,6 +596,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int accepted = 0;
         int32_t next_tok = 0;
         const uint16_t* round_taps_ptr = taps_dev;
+        if (is_tree && state_->has_ple && weights_->ple_uva_dev_ptr == nullptr) {
+            // Host-staged PLE: fetch the drafted tree and read its n-gram rows now, while the
+            // commit of the previous round is still running on the aux stream.
+            stage_ple_tree(static_cast<const kernels::TreeSpec*>(prop.tree_spec_dev));
+        }
         flush_pending_tree_commit();
 
         if (is_wide) {

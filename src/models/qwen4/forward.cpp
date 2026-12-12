@@ -23,6 +23,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -549,7 +552,8 @@ void State::PlePretouchWorker::shutdown() noexcept {
 }
 
 void Qwen4Runtime::stage_ple_async(std::span<const int32_t> tokens,
-                                   std::span<const int32_t> prev_tokens) {
+                                   std::span<const int32_t> prev_tokens,
+                                   const int8_t* tree_parent) {
     if (!state_->has_ple || tokens.empty()) return;
     const PleParams& pp = weights_->ple_table.params();
     const int n_tokens = static_cast<int>(tokens.size());
@@ -557,7 +561,7 @@ void Qwen4Runtime::stage_ple_async(std::span<const int32_t> tokens,
                  "qwen4: PLE token chunk exceeds staging capacity");
     const std::size_t n_rows = static_cast<std::size_t>(n_tokens) * pp.n_heads;
     state_->ple_row_ids.resize(n_rows);
-    hash_tokens(pp, tokens, prev_tokens, state_->ple_row_ids);
+    hash_tokens(pp, tokens, prev_tokens, state_->ple_row_ids, tree_parent);
 
     const std::size_t slot = static_cast<std::size_t>(state_->ple_ring_slot);
     state_->ple_ring_slot ^= 1;
@@ -1939,6 +1943,8 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
         }
     } else if (ple_uva) {
         upload_ple_prev_from_history();
+    } else if (state_->has_ple) {
+        state_->ple_ready_event.wait(stream_.get());
     }
 
     const bool use_graph = allow_graph && graphs_enabled_;
@@ -1979,7 +1985,7 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
                          tree_spec_dev);
     }
 
-    if (state_->has_ple && !ple_uva && !is_tree) {
+    if (state_->has_ple && !ple_uva) {
         state_->ple_consumed_event.record(stream_.get());
         state_->ple_dev_in_use = true;
     }
@@ -2013,6 +2019,46 @@ void Qwen4Runtime::stage_ple_from_history(std::span<const int32_t> tokens) {
         take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
         static_cast<std::size_t>(take));
     stage_ple_async(tokens, prev_span);
+}
+
+// Tree verify with a host-staged PLE table: the tree nodes are drafted on the GPU, so fetch the
+// spec, hash every node's n-gram along its parent chain, and stage the rows like a linear batch.
+void Qwen4Runtime::stage_ple_tree(const kernels::TreeSpec* tree_spec_dev) {
+    kernels::TreeSpec spec{};
+    const auto t0 = std::chrono::steady_clock::now();
+    CUDA_CHECK(cudaMemcpyAsync(&spec, tree_spec_dev, sizeof(spec), cudaMemcpyDeviceToHost,
+                               stream_.get()));
+    cuda::sync_download(stream_.get());
+    const auto t1 = std::chrono::steady_clock::now();
+    std::array<int32_t, kernels::k_max_tree_nodes> toks{};
+    std::array<int8_t, kernels::k_max_tree_nodes> parent{};
+    const int nodes = std::clamp(static_cast<int>(spec.num_nodes), 0, kernels::k_max_tree_nodes);
+    for (int i = 0; i < kernels::k_max_tree_nodes; ++i) {
+        const bool live = i < nodes;
+        // Unused nodes mirror the root so their rows dedupe away inside the gather.
+        toks[static_cast<std::size_t>(i)] = live ? spec.tokens[i] : spec.tokens[0];
+        const int p = live ? static_cast<int>(spec.parent[i]) : -1;
+        parent[static_cast<std::size_t>(i)] = static_cast<int8_t>((p >= 0 && p < i) ? p : -1);
+    }
+    const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
+    const int hist_len = static_cast<int>(state_->token_history.size());
+    const int take = std::min(n_prev, hist_len);
+    const std::span<const int32_t> prev_span(
+        take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
+        static_cast<std::size_t>(take));
+    stage_ple_async(std::span<const int32_t>(toks.data(), toks.size()), prev_span, parent.data());
+    if (std::getenv("SEPPIA_TREE_TIMING") != nullptr) {
+        static double sync_us = 0, stage_us = 0;
+        static long n = 0;
+        const auto t2 = std::chrono::steady_clock::now();
+        sync_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+        stage_us += std::chrono::duration<double, std::micro>(t2 - t1).count();
+        if (++n % 200 == 0) {
+            std::fprintf(stderr, "[tree-timing] n=%ld sync_us=%.1f stage_us=%.1f\n", n, sync_us / 200,
+                         stage_us / 200);
+            sync_us = stage_us = 0;
+        }
+    }
 }
 
 void Qwen4Runtime::commit_qsa_deferred(int keep_tokens, int round_pos, bool compact_tree,
