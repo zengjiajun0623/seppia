@@ -2731,7 +2731,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                 SEPPIA_CHECK(tap_fp != nullptr, "qwen4: cannot open SEPPIA_TAP_DUMP");
                 const int width = num_taps_ * model_.hidden;
                 std::vector<uint16_t> host(static_cast<std::size_t>(n) * width);
-                CUDA_CHECK(cudaStreamSynchronize(c.stream));
+                CUDA_CHECK(cudaStreamSynchronize(c.stream));  // perf-lint-ok: opt-in SEPPIA_TAP_DUMP dataset hook, off in prod
                 CUDA_CHECK(cudaMemcpy(host.data(), taps.data, host.size() * sizeof(uint16_t),
                                       cudaMemcpyDeviceToHost));
                 const int32_t hdr[4] = {0x53504154, static_cast<int32_t>(pos0), n, width};

@@ -1,25 +1,10 @@
 # Local patches on this branch (`ple-aio`)
 
-Three patches on top of `sfumato-ai/seppia` for running **Qwen4-35B-A3B UD-Q4_K_XL with the full BF16 n-gram (PLE) table on an NVMe SSD** on a single 24 GiB Ampere card, where host RAM is too tight to keep the 38 GiB BF16 table resident.
+Patches on top of `sfumato-ai/seppia` for running **Qwen4-35B-A3B UD-Q4_K_XL with the full BF16 n-gram (PLE) table on an NVMe SSD** on a single 24 GiB Ampere card, where host RAM is too tight to keep the 38 GiB BF16 table resident.
 
-## 1. Fast `io=direct` PLE reads (`src/models/qwen4/ple.cpp`)
+## 1. Fast `io=direct` PLE reads: now upstream
 
-Upstream `io=direct` issues one synchronous `pread(O_DIRECT)` per row on one thread, so each decode step pays rows × SSD latency and each 2K-token prefill chunk about 45 ms of serial reads. See issue sfumato-ai/seppia#134. The patch makes four changes:
-
-- **Batched reads**: every miss of a gather goes through Linux native AIO (`io_submit` / `io_getevents`, up to 512 reads in flight per thread). It needs no new dependency.
-- **Prefill fan-out**: large gathers (prefill chunks) spread over a persistent pool of submitters, 4 by default, to use several NVMe queues.
-- **Deduplication and caching**: rows repeated within a gather are read once, and a bounded set-associative RAM row cache (512 MiB) sits in front of the SSD.
-- **Prefetch**: `pretouch_ple_async` now prefetches the next prefill chunk into that cache in direct mode, so only the first chunk of a request reads cold.
-
-Environment switches:
-
-| Variable | Effect |
-|---|---|
-| `SEPPIA_PLE_AIO=0` | Use the old synchronous path |
-| `SEPPIA_PLE_AIO_VERIFY=1` | Check every gather against synchronous reads |
-| `SEPPIA_PLE_STATS=1` | Log gather timings |
-| `SEPPIA_PLE_CACHE_MB` | Size of the row cache |
-| `SEPPIA_PLE_AIO_THREADS` | Number of submitter threads |
+Our native-AIO PLE reader (issue sfumato-ai/seppia#134) was dropped in the 2026-12-14 rebase: upstream #180 merged an equivalent (batched `io_uring` O_DIRECT reads, dedup, sector coalescing, bounded RAM cache, `--ple-io` / `SEPPIA_PLE_IO`, `--ple-cache` / `SEPPIA_PLE_CACHE`). Our `SEPPIA_PLE_AIO*` and `SEPPIA_PLE_CACHE_MB` switches are gone; `SEPPIA_PLE_IO=direct` keeps working through upstream.
 
 ## 2. `--cvec-mode project` (`src/edit`, `src/models/qwen4`)
 
@@ -51,3 +36,9 @@ cmake --preset sm86 && cmake --build --preset sm86 -j
 ```
 
 Shard 2 can be the BF16 per-layer n-gram table. When host RAM is short, seppia switches to `io=direct` automatically.
+
+## Other local commits
+
+- Dataset hooks for drafter training (`SEPPIA_TAP_DUMP`, opt-in), `SEPPIA_SPEC_DEBUG` per-round log.
+- Tree verify with a host-staged PLE table (`SEPPIA_TREE_HOST_PLE=1`), adaptive tree/linear verify.
+- Prefill: cache-miss experts copied on a side stream; `SEPPIA_VRAM_RESERVE_MB`.
