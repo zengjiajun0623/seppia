@@ -6,6 +6,12 @@ Patches on top of `sfumato-ai/seppia` for running **Qwen4-35B-A3B UD-Q4_K_XL wit
 
 Our native-AIO PLE reader (issue sfumato-ai/seppia#134) was dropped in the 2026-12-14 rebase: upstream #180 merged an equivalent (batched `io_uring` O_DIRECT reads, dedup, sector coalescing, bounded RAM cache, `--ple-io` / `SEPPIA_PLE_IO`, `--ple-cache` / `SEPPIA_PLE_CACHE`). Our `SEPPIA_PLE_AIO*` and `SEPPIA_PLE_CACHE_MB` switches are gone; `SEPPIA_PLE_IO=direct` keeps working through upstream.
 
+On top of #180 this branch raises the Linux io_uring batch to 256 and splits large gathers (>=512 unique rows) over 4 reader threads. Upstream reads one 64-op batch at a time, which cost -12% cold prefill on 3.4K prompts on our SSD; with the patch 3.4K is flat and 13K +13% vs our old AIO reader.
+
+## 1b. Split-K 2 s8tc GEMV on <=96-SM GPUs (`src/kernels/dense/s8tc.cu`)
+
+#154 dropped the split-K 2 fused path for `sms <= n_tiles < 2*sms`. On the 3090 Ti those matrices fell back to `s8tc_gemv_16r_sk_kernel`: +0.24 ms GPU time per DFlash2 verify round (nsys, T=1), about -4% decode. Restored for GPUs with at most 96 SMs.
+
 ## 2. `--cvec-mode project` (`src/edit`, `src/models/qwen4`)
 
 Control vectors can be applied as a projection instead of an addition. For each steered layer, d is the sum of the scaled directions; s = |d| and v = d/|d|. After the MoE combine, every HC stream of every token gets `h -= s (h·v) v`. This matches the projection mode of the Strata engine and of patched llama.cpp builds.
