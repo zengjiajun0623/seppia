@@ -2209,8 +2209,12 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
     }
     const bool partial_wave = (n_tiles < eff_sms) && (n_tiles * 2 > eff_sms);
     const int min_blks = (m == 1 && partial_wave) ? 16 : 32;
-    if (m <= 8 && n_tiles < eff_sms && split_partial != nullptr && split_done != nullptr &&
-        n_tiles <= detail::k_q8_done_max_tiles && n_blks >= min_blks) {
+    // GA102 (3090/3090 Ti, 82-84 SMs): split-K 2 fused beats the 16r_sk fallback for
+    // sms <= n_tiles < 2*sms (dropped in #154; +0.24 ms per DFlash2 verify round on sm86).
+    const bool low_sm_split2 =
+        eff_sms <= 96 && n_tiles >= eff_sms && n_tiles < 2 * eff_sms && n_blks >= 64;
+    if (m <= 8 && (n_tiles < eff_sms || low_sm_split2) && split_partial != nullptr &&
+        split_done != nullptr && n_tiles <= detail::k_q8_done_max_tiles && n_blks >= min_blks) {
         const std::size_t elem_stride = (m == 1) ? 16u : 128u;
         const int max_sk_mem = static_cast<int>(
             detail::k_q8_partial_floats / (static_cast<std::size_t>(n_tiles) * elem_stride));
@@ -2220,7 +2224,8 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
                 ? (eff_sms * 4)
                 : ((m == 1) ? (eff_sms * 2)
                             : ((n_tiles * 8 < eff_sms) ? ((eff_sms * 5) / 2) : (eff_sms * 2)));
-        int split_k = pick_s8tc_split_k(n_tiles, n_blks, max_sk, target_ctas);
+        int split_k =
+            low_sm_split2 ? 1 : pick_s8tc_split_k(n_tiles, n_blks, max_sk, target_ctas);
         if (split_k == 1 && max_sk >= 2) split_k = 2;
         if (split_k > 1) {
             SEPPIA_CHECK(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(split_k) *
