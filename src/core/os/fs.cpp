@@ -49,7 +49,11 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t k_direct_align_min_bytes = 4096;
+#ifdef _WIN32
 constexpr std::size_t k_direct_batch_max_ops = 64;
+#else
+constexpr std::size_t k_direct_batch_max_ops = 256;
+#endif
 
 #ifdef _WIN32
 constexpr std::size_t k_cached_probe_min_bytes = std::size_t{256} << 10;

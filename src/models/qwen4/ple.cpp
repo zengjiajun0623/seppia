@@ -31,7 +31,10 @@ constexpr std::size_t k_direct_fallback_align_bytes = 4096;
 constexpr std::size_t k_auto_ple_cache_max_bytes = std::size_t{2} << 30;
 constexpr std::size_t k_auto_ple_cache_min_bytes = std::size_t{64} << 20;
 constexpr std::size_t k_min_ple_cache_slots = 1024;
-constexpr std::size_t k_direct_batch_max_ops = 64;
+constexpr std::size_t k_direct_batch_max_ops = 256;
+// Large (prefill) gathers fan out over this many reader threads, one io_uring each.
+constexpr std::size_t k_direct_par_threads = 4;
+constexpr std::size_t k_direct_par_min_rows = 512;
 constexpr std::size_t k_direct_coalesce_max_bytes = std::size_t{64} << 10;
 constexpr double k_mib_bytes = 1048576.0;
 
@@ -878,78 +881,121 @@ void PleHostTable::gather_rows_direct(std::span<const int32_t> row_ids, std::byt
 
     const std::size_t max_align =
         max_direct_align_bytes_ > 0 ? max_direct_align_bytes_ : k_direct_fallback_align_bytes;
-    std::array<std::size_t, k_direct_batch_max_ops> op_slab_offs{};
+    // scratch is thread_local: bind its vectors here so worker threads see the caller's copy.
+    std::vector<UniqueDirectMiss>& uniq = scratch.unique;
+    const std::vector<DirectMiss>& miss_list = scratch.misses;
+    auto read_span = [&](std::size_t u_begin, std::size_t u_end, std::vector<os::DirectReadOp>& ops,
+                         DirectBounce& slab_buf, uint64_t& reads) {
+        std::array<std::size_t, k_direct_batch_max_ops> op_slab_offs{};
+        for (std::size_t u_idx = u_begin; u_idx < u_end;) {
+            const std::size_t fi = uniq[u_idx].file_index;
+            const std::size_t align = direct_align_bytes_[fi];
+            const std::size_t chunk_begin = u_idx;
+            ops.clear();
+            std::size_t slab_cursor = 0;
+
+            while (u_idx < u_end && uniq[u_idx].file_index == fi) {
+                UniqueDirectMiss& um = uniq[u_idx];
+                const std::size_t req_off = um.file_offset & ~(align - 1);
+                const std::size_t req_end = math::align_up(um.file_offset + rb, align);
+
+                if (!ops.empty()) {
+                    os::DirectReadOp& prev = ops.back();
+                    const std::size_t prev_end = prev.aligned_offset_bytes + prev.aligned_bytes;
+                    if (um.file_offset + rb <= prev_end) {
+                        um.slab_offset = op_slab_offs[ops.size() - 1] +
+                                         (um.file_offset - prev.aligned_offset_bytes);
+                        ++u_idx;
+                        continue;
+                    }
+                    if (req_off <= prev_end &&
+                        req_end - prev.aligned_offset_bytes <= k_direct_coalesce_max_bytes) {
+                        const std::size_t add_bytes = req_end - prev_end;
+                        prev.aligned_bytes += add_bytes;
+                        slab_cursor += add_bytes;
+                        um.slab_offset = op_slab_offs[ops.size() - 1] +
+                                         (um.file_offset - prev.aligned_offset_bytes);
+                        ++u_idx;
+                        continue;
+                    }
+                }
+                if (ops.size() == k_direct_batch_max_ops) break;
+                slab_cursor = math::align_up(slab_cursor, align);
+                const std::size_t op_off = slab_cursor;
+                op_slab_offs[ops.size()] = op_off;
+                ops.push_back(os::DirectReadOp{req_off, nullptr, req_end - req_off});
+                slab_cursor += (req_end - req_off);
+                um.slab_offset = op_off + (um.file_offset - req_off);
+                ++u_idx;
+            }
+            const std::size_t chunk_end = u_idx;
+
+            std::byte* slab = slab_buf.ensure(slab_cursor, max_align);
+            for (std::size_t k = 0; k < ops.size(); ++k) {
+                ops[k].aligned_dst = slab + op_slab_offs[k];
+            }
+            owned_files_[fi].read_direct_batch(ops);
+            reads += static_cast<uint64_t>(ops.size());
+
+            if (dst != nullptr) {
+                for (std::size_t u = chunk_begin; u < chunk_end; ++u) {
+                    const UniqueDirectMiss& um = uniq[u];
+                    const std::byte* src = slab + um.slab_offset;
+                    for (std::size_t m = um.miss_begin; m < um.miss_end; ++m) {
+                        std::memcpy(dst + miss_list[m].out_idx * rb, src, rb);
+                    }
+                }
+            }
+            if (cached) {
+                std::lock_guard<std::mutex> lk(ram_cache_->mu);
+                for (std::size_t u = chunk_begin; u < chunk_end; ++u) {
+                    const UniqueDirectMiss& um = uniq[u];
+                    const uint32_t rid = static_cast<uint32_t>(um.row_id);
+                    const std::size_t slot = ram_cache_->slot_of(rid);
+                    std::memcpy(ram_cache_->vals + slot * rb, slab + um.slab_offset, rb);
+                    ram_cache_->tags[slot] = rid + 1u;
+                }
+            }
+        }
+    };
     uint64_t local_reads = 0;
-
-    for (std::size_t u_idx = 0; u_idx < scratch.unique.size();) {
-        const std::size_t fi = scratch.unique[u_idx].file_index;
-        const std::size_t align = direct_align_bytes_[fi];
-        const std::size_t chunk_begin = u_idx;
-        scratch.ops.clear();
-        std::size_t slab_cursor = 0;
-
-        while (u_idx < scratch.unique.size() && scratch.unique[u_idx].file_index == fi) {
-            UniqueDirectMiss& um = scratch.unique[u_idx];
-            const std::size_t req_off = um.file_offset & ~(align - 1);
-            const std::size_t req_end = math::align_up(um.file_offset + rb, align);
-
-            if (!scratch.ops.empty()) {
-                os::DirectReadOp& prev = scratch.ops.back();
-                const std::size_t prev_end = prev.aligned_offset_bytes + prev.aligned_bytes;
-                if (um.file_offset + rb <= prev_end) {
-                    um.slab_offset = op_slab_offs[scratch.ops.size() - 1] +
-                                     (um.file_offset - prev.aligned_offset_bytes);
-                    ++u_idx;
-                    continue;
+    const std::size_t n_unique = scratch.unique.size();
+    if (n_unique < k_direct_par_min_rows) {
+        read_span(0, n_unique, scratch.ops, scratch.slab, local_reads);
+    } else {
+        const std::size_t parts = std::min(k_direct_par_threads, n_unique / (k_direct_par_min_rows / 2));
+        const std::size_t chunk = (n_unique + parts - 1) / parts;
+        std::vector<uint64_t> part_reads(parts, 0);
+        std::mutex err_mu;
+        std::exception_ptr err_ptr;
+        auto run_part = [&](std::size_t p) {
+            const std::size_t b = p * chunk, e = std::min(n_unique, b + chunk);
+            if (b >= e) return;
+            try {
+                if (p == 0) {
+                    read_span(b, e, scratch.ops, scratch.slab, part_reads[p]);
+                } else {
+                    std::vector<os::DirectReadOp> ops;
+                    DirectBounce slab_buf;
+                    read_span(b, e, ops, slab_buf, part_reads[p]);
                 }
-                if (req_off <= prev_end &&
-                    req_end - prev.aligned_offset_bytes <= k_direct_coalesce_max_bytes) {
-                    const std::size_t add_bytes = req_end - prev_end;
-                    prev.aligned_bytes += add_bytes;
-                    slab_cursor += add_bytes;
-                    um.slab_offset = op_slab_offs[scratch.ops.size() - 1] +
-                                     (um.file_offset - prev.aligned_offset_bytes);
-                    ++u_idx;
-                    continue;
-                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err_ptr) err_ptr = std::current_exception();
             }
-            if (scratch.ops.size() == k_direct_batch_max_ops) break;
-            slab_cursor = math::align_up(slab_cursor, align);
-            const std::size_t op_off = slab_cursor;
-            op_slab_offs[scratch.ops.size()] = op_off;
-            scratch.ops.push_back(os::DirectReadOp{req_off, nullptr, req_end - req_off});
-            slab_cursor += (req_end - req_off);
-            um.slab_offset = op_off + (um.file_offset - req_off);
-            ++u_idx;
+        };
+        std::vector<std::thread> workers;
+        workers.reserve(parts - 1);
+        std::size_t spawned = 1;
+        try {
+            for (; spawned < parts; ++spawned) workers.emplace_back(run_part, spawned);
+        } catch (...) {
         }
-        const std::size_t chunk_end = u_idx;
-
-        std::byte* slab = scratch.slab.ensure(slab_cursor, max_align);
-        for (std::size_t k = 0; k < scratch.ops.size(); ++k) {
-            scratch.ops[k].aligned_dst = slab + op_slab_offs[k];
-        }
-        owned_files_[fi].read_direct_batch(scratch.ops);
-        local_reads += static_cast<uint64_t>(scratch.ops.size());
-
-        if (dst != nullptr) {
-            for (std::size_t u = chunk_begin; u < chunk_end; ++u) {
-                const UniqueDirectMiss& um = scratch.unique[u];
-                const std::byte* src = slab + um.slab_offset;
-                for (std::size_t m = um.miss_begin; m < um.miss_end; ++m) {
-                    std::memcpy(dst + scratch.misses[m].out_idx * rb, src, rb);
-                }
-            }
-        }
-        if (cached) {
-            std::lock_guard<std::mutex> lk(ram_cache_->mu);
-            for (std::size_t u = chunk_begin; u < chunk_end; ++u) {
-                const UniqueDirectMiss& um = scratch.unique[u];
-                const uint32_t rid = static_cast<uint32_t>(um.row_id);
-                const std::size_t slot = ram_cache_->slot_of(rid);
-                std::memcpy(ram_cache_->vals + slot * rb, slab + um.slab_offset, rb);
-                ram_cache_->tags[slot] = rid + 1u;
-            }
-        }
+        run_part(0);
+        for (std::size_t p = spawned; p < parts; ++p) run_part(p);  // thread spawn failed
+        for (std::thread& t : workers) t.join();
+        if (err_ptr) std::rethrow_exception(err_ptr);
+        for (const uint64_t r : part_reads) local_reads += r;
     }
     if (ram_cache_ && local_reads > 0) {
         ram_cache_->disk_reads.fetch_add(local_reads, std::memory_order_relaxed);
