@@ -74,7 +74,7 @@ bool tree_adapt_enabled() {
 std::FILE* spec_dbg_file() {
     static std::FILE* fp = [] {
         const std::string path = seppia::env::str("SEPPIA_SPEC_DEBUG");
-        return path.empty() ? nullptr : std::fopen(path.c_str(), "a");
+        return path.empty() ? nullptr : std::fopen(path.c_str(), "a");  // perf-lint-ok: opt-in append-mode debug log, Linux only
     }();
     return fp;
 }
