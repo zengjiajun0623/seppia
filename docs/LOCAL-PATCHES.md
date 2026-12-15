@@ -48,3 +48,10 @@ Shard 2 can be the BF16 per-layer n-gram table. When host RAM is short, seppia s
 - Dataset hooks for drafter training (`SEPPIA_TAP_DUMP`, opt-in), `SEPPIA_SPEC_DEBUG` per-round log.
 - Tree verify with a host-staged PLE table (`SEPPIA_TREE_HOST_PLE=1`), adaptive tree/linear verify.
 - Prefill: cache-miss experts copied on a side stream; `SEPPIA_VRAM_RESERVE_MB`.
+
+## 2026-12-15: rebased onto 99beaab
+
+- #194 and related changes rewrote the s8tc split-K selection; the sm86 branch (split-K 2 for
+  `sms <= n_tiles < 2*sms` on <=96-SM GPUs) now lives in that new block as `low_sm_split2`.
+- `SEPPIA_TREE_HOST_PLE` staging kept; upstream #209 removed the neighbouring wide-stash local.
+- A/B on the 3090 Ti vs cb8d975: decode 0%, edit +1.6%, cold prefill +6% (3.4K) / +9% (13K).
